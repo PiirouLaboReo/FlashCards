@@ -40,7 +40,7 @@ const SR = 16000;
 const $ = s => document.querySelector(s), app = $('#app');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 // COLLEZ ICI l'adresse du déploiement Apps Script (elle se termine par /exec)
-const API = 'COLLEZ_ICI_L_ADRESSE_EXEC';
+const API = 'https://script.google.com/macros/s/AKfycbxXPDvNDE1DFn613q-MzfhgXSAZPfk04qx3VQXRVyHWrFTXKN47H-BeYdmpVC7Ws1Sr1w/exec';
 let code = '';
 const gs = (f, ...a) => {
   if (API.indexOf('https://') !== 0) return Promise.reject(new Error('Adresse /exec non renseignée dans index.html'));
