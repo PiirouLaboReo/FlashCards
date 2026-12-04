@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flash cards · Reo Māòhi</title>
+<style>
+:root{--nuit:#14213d;--sable:#efe6d2;--or:#b8964a;--ok:#2e7d52;--ko:#a63d2f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--nuit);color:var(--sable);font:17px/1.5 system-ui,sans-serif;min-height:100vh;display:grid;place-items:center;padding:16px}
+main{width:100%;max-width:480px}
+h1{font:400 1.7rem Georgia,serif;margin:0 0 18px}
+input{width:100%;padding:12px;margin:0 0 10px;border:1px solid var(--or);border-radius:8px;background:transparent;color:inherit;font:inherit}
+button{font:inherit;cursor:pointer;border:1px solid var(--or);background:transparent;color:inherit;border-radius:8px;padding:11px 16px}
+button:hover,button:focus-visible{background:var(--or);color:var(--nuit);outline:none}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.row button{flex:1}
+.bar{height:4px;background:#ffffff26;border-radius:2px;margin-bottom:14px}.bar i{display:block;height:100%;background:var(--or);border-radius:2px}
+.tag{font-size:.85rem;opacity:.75;margin-bottom:6px}
+.card{background:var(--sable);color:var(--nuit);border-radius:14px;padding:26px 16px;text-align:center;min-height:190px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px}
+.card img{max-width:100%;max-height:200px;border-radius:8px}
+.mot{font:400 2.6rem Georgia,serif}
+.syl{font:inherit;color:var(--nuit);border:0;border-bottom:2px solid var(--or);border-radius:4px;padding:0 6px;margin:0 2px}
+.syl:hover,.syl:focus-visible{background:var(--or);color:var(--nuit)}
+.hint{font-size:.85rem;opacity:.7}
+#res{margin:14px 0 0;min-height:3.2em}.ok{color:#7fd6a1}.ko{color:#f0a090}
+.rec{background:var(--ko);border-color:var(--ko);color:#fff}
+.tag{display:flex;justify-content:space-between}
+.card.blanc{background:#fff;color:#000}.card.blanc .mot,.card.blanc .syl{color:#000}
+.mot{line-height:1.15;overflow-wrap:anywhere}
+.fantome{position:absolute;pointer-events:none;z-index:5;color:var(--or);font-family:Georgia,serif;animation:monte .8s ease-out forwards}
+@keyframes monte{from{opacity:1;transform:translateY(0)}to{opacity:0;transform:translateY(-52px)}}
+@media (prefers-reduced-motion:reduce){.fantome{display:none}}
+@media (prefers-reduced-motion:no-preference){.bar i{transition:width .3s}}
+</style></head><body><main id="app"></main>
+<script>
+// ---------- Réglages (à calibrer avec de vrais enregistrements) ----------
+const AUTO = 95, BAS = 60; // note >= AUTO : carte suivante automatique ; note <= BAS : écoute du modèle puis nouvel essai
+const D_BON = 1.1, D_MAUVAIS = 2.2; // distance moyenne DTW : bonne / mauvaise correspondance
+const SR = 16000;
+ 
+const $ = s => document.querySelector(s), app = $('#app');
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// COLLEZ ICI l'adresse du déploiement Apps Script (elle se termine par /exec)
+const API = 'COLLEZ_ICI_L_ADRESSE_EXEC';
+let code = '';
+const gs = (f, ...a) => {
+  if (API.indexOf('https://') !== 0) return Promise.reject(new Error('Adresse /exec non renseignée dans index.html'));
+  return fetch(API, { method: 'POST', body: JSON.stringify({ f, a, code }) })
+    .then(r => { if (!r.ok) throw new Error('Serveur injoignable (code ' + r.status + ')'); return r.json(); })
+    .then(j => { if (j && j.erreur) throw new Error(j.erreur); return j.r; });
+};
+const cl = v => Math.max(0, Math.min(100, Math.round(v)));
+let eleve = '', niveau = '', paquet = [], tous = [], prog = {}, i = 0, essais = 0, prec = null, cache = {}, rec, chunks, flux;
+ 
+// ---------- Syllabes (graphie Turo a Raapoto : macron = voyelle longue ; accent grave = coup de glotte) ----------
+const decoupe = t => (t.normalize('NFC').match(/[fhmnprtv]?[aeiouāēīōūàèìòù]/giu) || [t]);
+// Nom du fichier dans syllabes/ : « tā » -> taL ; « ò » -> oQ ; « hò » -> hoQ
+const cle = s => s.toLowerCase().normalize('NFD').replace(/\u0304/g, 'L').replace(/\u0300/g, 'Q');
+ 
+// ---------- Médias ----------
+async function media(d, nom) { const k = d + '/' + nom; if (!(k in cache)) cache[k] = await gs('getMedia', d, nom).catch(() => null); return cache[k]; }
+const audioEl = m => new Audio('data:' + m.mime + ';base64,' + m.b64);
+const b2ab = b => Uint8Array.from(atob(b), c => c.charCodeAt(0)).buffer;
+const noms = c => c.audios || [c.audio];
+ 
+// ---------- Écrans ----------
+function accueil() {
+  app.innerHTML = `<h1>Flash cards · Reo Māòhi</h1>
+  <input id="pn" placeholder="Prénom" autocomplete="given-name"><input id="nm" placeholder="Nom" autocomplete="family-name"><input id="cc" placeholder="Code de classe" autocomplete="off">
+  <div class="row"><button onclick="go('intermediaire')">Intermédiaire</button><button onclick="go('locuteur')">Locuteur</button></div><p id="msg"></p>`;
+}
+const pts = () => tous.reduce((s, c) => s + (prog[c.id] || 0), 0);
+function entete() { // la progression reste affichée et ne baisse jamais (on garde la meilleure note de chaque mot)
+  const max = tous.length * 100;
+  return `<div class="bar"><i style="width:${max ? 100 * pts() / max : 0}%"></i></div><div class="tag"><span>Points : ${pts()} / ${max}</span><span>Mot ${Math.min(i + 1, paquet.length)} sur ${paquet.length}</span></div>`;
+}
+async function go(n) {
+  const p = $('#pn').value.trim(), m = $('#nm').value.trim();
+  code = $('#cc').value.trim();
+  if (!p || !m || !code) { $('#msg').textContent = 'Entrez votre prénom, votre nom et le code de classe.'; return; }
+  eleve = p + '_' + m; niveau = n; $('#msg').textContent = 'Chargement…';
+  try { tous = (await gs('getCartes')).filter(c => c.niveau === n); prog = (await gs('getProgression', eleve, n)) || {}; }
+  catch (e) { $('#msg').textContent = 'Chargement impossible : ' + e.message; return; }
+  if (!tous.length) { $('#msg').textContent = 'Aucune carte pour ce niveau.'; return; }
+  paquet = tous.filter(c => (prog[c.id] || 0) < AUTO).sort(() => Math.random() - .5); i = 0; carte();
+}
+async function carte() {
+  if (i >= paquet.length) { app.innerHTML = `<h1>Terminé</h1><p>Points : ${pts()} / ${tous.length * 100}</p><div class="row"><button onclick="accueil()">Retour</button></div>`; return; }
+  essais = 0; prec = null; const c = paquet[i]; let img = '';
+  if (c.type === 'objet' && c.image) { const m = await media('images', c.image.replace(/\.[^.]+$/, '')); if (m) img = `<img src="data:${m.mime};base64,${m.b64}" alt="">`; }
+  const inter = niveau === 'intermediaire', z = inter ? 2.4 + Math.random() * 3.4 : 3.4; // intermédiaire : taille du mot variable
+  const fs = `min(${z.toFixed(1)}rem,${(150 / Math.max(c.texte.length, 3)).toFixed(1)}vw)`;
+  app.innerHTML = `<div id="entete">${entete()}</div>
+  <div class="card${inter ? ' blanc' : ''}">${img}<div class="mot" id="mot" style="font-size:${fs}"></div><div class="hint" id="aide"></div></div>
+  <div class="row" id="actions"><button id="bRec" onclick="basculer()">Enregistrer</button></div><div id="res" role="status"></div>`;
+  if (c.type !== 'objet') $('#mot').textContent = c.texte;
+}
+function suivant() {
+  const c = paquet[i];
+  if ((prog[c.id] || 0) < AUTO && !c.rep) { c.rep = 1; paquet.push(c); } // un mot non maîtrisé revient une fois en fin de série
+  i++; carte();
+}
+async function modele() {
+  const m = await media('modeles', noms(paquet[i])[0]);
+  m ? audioEl(m).play() : ($('#aide').textContent = 'Audio modèle introuvable.');
+}
+ 
+// ---------- Aide « syllabe par syllabe » (pour les élèves en difficulté) ----------
+function aideSyllabes() {
+  const c = paquet[i], sy = c.syllabes || decoupe(c.texte);
+  $('#mot').innerHTML = sy.map((t, k) => `<button class="syl" onclick="jouerSyl(${k},this)">${esc(t)}</button>`).join('');
+  $('#aide').textContent = 'Touchez une syllabe pour l’entendre.';
+}
+function montee(el) { // la syllabe s'élève en fondu pendant qu'elle est jouée
+  if (matchMedia('(prefers-reduced-motion:reduce)').matches) return;
+  const r = el.getBoundingClientRect(), g = document.createElement('span');
+  g.className = 'fantome'; g.textContent = el.textContent;
+  g.style.cssText = `left:${r.left + scrollX}px;top:${r.top + scrollY}px;font-size:${getComputedStyle(el).fontSize}`;
+  document.body.appendChild(g); setTimeout(() => g.remove(), 850);
+}
+async function jouerSyl(k, el) {
+  montee(el); const c = paquet[i], sy = c.syllabes || decoupe(c.texte);
+  if (c.t && c.t[k]) { // option : minutage dans l'audio modèle  "t":[[0,0.3],[0.3,0.6]]
+    const m = await media('modeles', noms(c)[0]);
+    if (m) { const a = audioEl(m), [s, e] = c.t[k]; a.addEventListener('loadedmetadata', () => { a.currentTime = s; a.play(); setTimeout(() => a.pause(), (e - s) * 1000); }); return; }
+  }
+  const m = await media('syllabes', cle(sy[k]));
+  m ? audioEl(m).play() : ($('#aide').textContent = 'Pas encore d’audio pour « ' + sy[k] + ' ».');
+}
+ 
+// ---------- Enregistrement ----------
+async function basculer() {
+  const b = $('#bRec');
+  if (rec && rec.state === 'recording') { rec.stop(); flux.getTracks().forEach(t => t.stop()); return; }
+  try { flux = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch (e) { $('#res').textContent = 'Microphone refusé : autorisez-le dans le navigateur.'; return; }
+  const mt = ['audio/webm;codecs=opus', 'audio/mp4'].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+  rec = new MediaRecorder(flux, mt ? { mimeType: mt } : {}); chunks = [];
+  rec.ondataavailable = e => chunks.push(e.data); rec.onstop = analyser; rec.start();
+  $('#actions').innerHTML = '<button id="bRec" class="rec" onclick="basculer()">Arrêter</button>'; $('#res').textContent = 'Parlez…';
+}
+async function analyser() {
+  const r = $('#res'), c = paquet[i], blob = new Blob(chunks, { type: rec.mimeType }); r.textContent = 'Analyse…';
+  $('#actions').innerHTML = '';
+  try {
+    const x = await decode(await blob.arrayBuffer());
+    if (x.length < 4000) { r.textContent = 'Enregistrement trop court ou vide. Réessayez.'; $('#actions').innerHTML = '<button id="bRec" onclick="basculer()">Enregistrer</button>'; return; }
+    let best = null;
+    for (const nm of noms(c)) {
+      const m = await media('modeles', nm); if (!m) continue;
+      const s = score(x, await decode(b2ab(m.b64)));
+      if (!best || s.phon + (s.pros || 0) > best.phon + (best.pros || 0)) best = s;
+    }
+    if (!best) { r.textContent = 'Audio modèle introuvable.'; return; }
+    const sc = niveau === 'locuteur' && best.pros !== null ? cl(.6 * best.phon + .4 * best.pros) : best.phon;
+    sauver(blob, c.id, sc >= AUTO, sc); verdict(sc, best);
+  } catch (e) { r.textContent = 'Analyse impossible : ' + e.message; }
+}
+async function verdict(sc, s) {
+  const r = $('#res'), c = paquet[i], bt = (t, f) => `<button onclick="${f}">${t}</button>`;
+  essais++; const avant = prec; prec = sc;
+  if (sc > (prog[c.id] || 0)) { prog[c.id] = sc; gs('sauverProgression', eleve, niveau, prog).catch(() => {}); }
+  $('#entete').innerHTML = entete();
+  if (c.type === 'objet') $('#mot').textContent = c.texte; // l'objet est nommé : on révèle le mot
+  const detail = niveau === 'locuteur' && s.pros !== null ? ` (prononciation ${s.phon} · prosodie ${s.pros})` : '';
+  const note = `Note : <b>${sc}/100</b>${detail}${avant !== null ? ` · essai précédent : ${avant}` : ''}<br>Meilleure note de ce mot : ${prog[c.id]}/100`;
+  const rejouer = bt('Réessayer', 'basculer()'), ecouter = bt('Écouter le modèle', 'modele()');
+  if (sc >= AUTO) {
+    r.innerHTML = `<span class="ok">Excellent !</span> ${note}`; $('#actions').innerHTML = '';
+    setTimeout(suivant, 1800);
+  } else if (sc <= BAS) {
+    r.innerHTML = `<span class="ko">À retravailler.</span> ${note}<br>Écoutez le modèle, puis réessayez pour débloquer tous les points.`;
+    $('#actions').innerHTML = rejouer + ecouter + bt('Syllabe par syllabe', 'aideSyllabes()') + (essais >= 2 ? bt('Suivant', 'suivant()') : '');
+    modele();
+  } else {
+    r.innerHTML = `<span class="ok">Bien.</span> ${note}<br>Réessayez pour monter vers 100, ou passez au mot suivant.`;
+    $('#actions').innerHTML = rejouer + ecouter + bt('Suivant', 'suivant()');
+  }
+}
+function sauver(blob, id, ok, sc) {
+  const fr = new FileReader();
+  fr.onload = () => gs('sauverEssai', eleve, id, ok, sc, String(fr.result).split(',')[1], blob.type).catch(() => {});
+  fr.readAsDataURL(blob);
+}
+ 
+// ---------- Analyse audio (dans le navigateur) ----------
+async function decode(ab) {
+  const c = new (window.AudioContext || window.webkitAudioContext)(), b = await c.decodeAudioData(ab); c.close();
+  const o = new OfflineAudioContext(1, Math.max(1, Math.ceil(b.duration * SR)), SR), s = o.createBufferSource();
+  s.buffer = b; s.connect(o.destination); s.start(); return trim((await o.startRendering()).getChannelData(0));
+}
+function trim(x) { // retire le silence au début et à la fin
+  const n = Math.floor(x.length / 160), e = [];
+  for (let k = 0; k < n; k++) { let s = 0; for (let j = 0; j < 160; j++) s += x[k * 160 + j] ** 2; e.push(s / 160); }
+  const th = Math.max(...e, 1e-9) * 0.01, a = e.findIndex(v => v > th), z = e.length - 1 - [...e].reverse().findIndex(v => v > th);
+  return a < 0 ? x : x.slice(Math.max(0, a - 5) * 160, (z + 6) * 160);
+}
+function fft(re, im) {
+  const n = re.length;
+  for (let k = 1, j = 0; k < n; k++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (k < j) { [re[k], re[j]] = [re[j], re[k]]; [im[k], im[j]] = [im[j], im[k]]; } }
+  for (let l = 2; l <= n; l <<= 1) { const a = -2 * Math.PI / l; for (let k = 0; k < n; k += l) for (let q = 0; q < l / 2; q++) { const c = Math.cos(a * q), s = Math.sin(a * q), u = k + q, v = u + l / 2, tr = re[v] * c - im[v] * s, ti = re[v] * s + im[v] * c; re[v] = re[u] - tr; im[v] = im[u] - ti; re[u] += tr; im[u] += ti; } }
+}
+const NF = 26, NFFT = 512, mel = h => 2595 * Math.log10(1 + h / 700), imel = m => 700 * (10 ** (m / 2595) - 1);
+const FB = (() => {
+  const p = []; for (let k = 0; k < NF + 2; k++) p.push(Math.floor((NFFT + 1) * imel(mel(100) + k * (mel(7000) - mel(100)) / (NF + 1)) / SR));
+  const fb = []; for (let m = 1; m <= NF; m++) { const f = new Float32Array(NFFT / 2 + 1); for (let k = p[m - 1]; k < p[m]; k++) f[k] = (k - p[m - 1]) / (p[m] - p[m - 1]); for (let k = p[m]; k < p[m + 1]; k++) f[k] = (p[m + 1] - k) / (p[m + 1] - p[m]); fb.push(f); }
+  return fb;
+})();
+function mfcc(x) {
+  const out = [], w = Array.from({ length: 400 }, (_, k) => .54 - .46 * Math.cos(2 * Math.PI * k / 399));
+  for (let s = 0; s + 400 <= x.length; s += 160) {
+    const re = new Float32Array(NFFT), im = new Float32Array(NFFT);
+    for (let k = 0; k < 400; k++) re[k] = (x[s + k] - (k ? .97 * x[s + k - 1] : 0)) * w[k];
+    fft(re, im); const pw = []; for (let k = 0; k <= NFFT / 2; k++) pw.push(re[k] * re[k] + im[k] * im[k]);
+    const l = FB.map(f => { let a = 0; for (let k = 0; k < f.length; k++) a += f[k] * pw[k]; return Math.log(a + 1e-10); }), c = [];
+    for (let n = 1; n <= 12; n++) { let a = 0; for (let m = 0; m < NF; m++) a += l[m] * Math.cos(Math.PI * n * (m + .5) / NF); c.push(a); }
+    out.push(c);
+  }
+  for (let d = 0; d < 12; d++) { let m = 0, v = 0; out.forEach(c => m += c[d]); m /= out.length; out.forEach(c => v += (c[d] - m) ** 2); const sd = Math.sqrt(v / out.length) || 1; out.forEach(c => c[d] = (c[d] - m) / sd); }
+  return out;
+}
+function dtw(a, b, d) {
+  const n = a.length, m = b.length; let p = new Float64Array(m + 1).fill(Infinity); p[0] = 0;
+  for (let k = 1; k <= n; k++) { const c = new Float64Array(m + 1).fill(Infinity); for (let j = 1; j <= m; j++) c[j] = d(a[k - 1], b[j - 1]) + Math.min(p[j], p[j - 1], c[j - 1]); p = c; }
+  return p[m] / (n + m);
+}
+const eu = (u, v) => Math.sqrt(u.reduce((s, x, k) => s + (x - v[k]) ** 2, 0));
+function f0(x) { // hauteur en demi-tons, par autocorrélation
+  const o = [];
+  for (let s = 0; s + 960 <= x.length; s += 160) {
+    let e = 0; for (let k = 0; k < 640; k++) e += x[s + k] ** 2;
+    let best = 0, bl = 0; if (e / 640 > 1e-5) for (let l = 40; l <= 267; l++) { let a = 0; for (let k = 0; k < 640; k++) a += x[s + k] * x[s + k + l]; if (a > best) { best = a; bl = l; } }
+    o.push(bl && best / e > .35 ? 12 * Math.log2(SR / bl / 100) : null);
+  }
+  return o;
+}
+function rs(a, n) { return Array.from({ length: n }, (_, k) => { const t = k * (a.length - 1) / (n - 1), q = Math.floor(t), f = t - q; return a[q] * (1 - f) + a[Math.min(q + 1, a.length - 1)] * f; }); }
+function contour(x) {
+  const f = f0(x), v = f.filter(a => a !== null); if (v.length < 5) return null;
+  const med = [...v].sort((a, b) => a - b)[v.length >> 1], g = f.map(a => a === null ? null : a - med), ix = g.map((a, k) => a === null ? -1 : k).filter(k => k >= 0);
+  return rs(g.map((a, k) => { if (a !== null) return a; const p = ix.filter(j => j < k).pop(), n = ix.find(j => j > k); return p === undefined ? g[n] : n === undefined ? g[p] : g[p] + (g[n] - g[p]) * (k - p) / (n - p); }), 40);
+}
+function enveloppe(x) { const e = []; for (let k = 0; k + 160 <= x.length; k += 160) { let s = 0; for (let j = 0; j < 160; j++) s += x[k + j] ** 2; e.push(Math.sqrt(s / 160)); } return rs(e, 40); }
+function pearson(a, b) { const n = a.length, ma = a.reduce((s, v) => s + v, 0) / n, mb = b.reduce((s, v) => s + v, 0) / n; let sab = 0, sa = 0, sb = 0; for (let k = 0; k < n; k++) { sab += (a[k] - ma) * (b[k] - mb); sa += (a[k] - ma) ** 2; sb += (b[k] - mb) ** 2; } return sab / (Math.sqrt(sa * sb) || 1); }
+function score(x, y) {
+  const d = dtw(mfcc(x), mfcc(y), eu), phon = cl(100 * (D_MAUVAIS - d) / (D_MAUVAIS - D_BON));
+  const cx = contour(x), cy = contour(y), rythme = cl(100 * pearson(enveloppe(x), enveloppe(y))), r = x.length / y.length, duree = cl(100 * Math.min(r, 1 / r));
+  let pros;
+  if (cx && cy) { const rmsd = Math.sqrt(cx.reduce((s, v, k) => s + (v - cy[k]) ** 2, 0) / 40); pros = cl(.5 * (100 * (1 - rmsd / 4)) + .35 * rythme + .15 * duree); }
+  else pros = cl(.7 * rythme + .3 * duree);
+  return { phon, pros, d };
+}
+accueil();
+</script></body></html>
+ 
