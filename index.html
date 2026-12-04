@@ -32,6 +32,12 @@ button:hover,button:focus-visible{background:var(--or);color:var(--nuit);outline
 @media (prefers-reduced-motion:no-preference){.bar i{transition:width .3s}}
 </style></head><body><main id="app"></main>
 <script>
+// =====================================================================
+// COLLEZ ICI l'adresse du déploiement Apps Script (elle se termine par /exec)
+// Gardez les guillemets simples de chaque côté.
+const API = 'COLLEZ_ICI_L_ADRESSE_EXEC';
+// =====================================================================
+ 
 // ---------- Réglages (à calibrer avec de vrais enregistrements) ----------
 const AUTO = 95, BAS = 60; // note >= AUTO : carte suivante automatique ; note <= BAS : écoute du modèle puis nouvel essai
 const D_BON = 1.1, D_MAUVAIS = 2.2; // distance moyenne DTW : bonne / mauvaise correspondance
@@ -39,17 +45,14 @@ const SR = 16000;
  
 const $ = s => document.querySelector(s), app = $('#app');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-// COLLEZ ICI l'adresse du déploiement Apps Script (elle se termine par /exec)
-const API = 'https://script.google.com/macros/s/AKfycbxXPDvNDE1DFn613q-MzfhgXSAZPfk04qx3VQXRVyHWrFTXKN47H-BeYdmpVC7Ws1Sr1w/exec';
-let code = '';
 const gs = (f, ...a) => {
   if (API.indexOf('https://') !== 0) return Promise.reject(new Error('Adresse /exec non renseignée dans index.html'));
-  return fetch(API, { method: 'POST', body: JSON.stringify({ f, a, code }) })
+  return fetch(API, { method: 'POST', body: JSON.stringify({ f, a }) })
     .then(r => { if (!r.ok) throw new Error('Serveur injoignable (code ' + r.status + ')'); return r.json(); })
     .then(j => { if (j && j.erreur) throw new Error(j.erreur); return j.r; });
 };
 const cl = v => Math.max(0, Math.min(100, Math.round(v)));
-let eleve = '', niveau = '', paquet = [], tous = [], prog = {}, i = 0, essais = 0, prec = null, cache = {}, rec, chunks, flux;
+let eleve = '', niveau = '', paquet = [], tous = [], prog = {}, i = 0, essais = 0, prec = null, cache = {}, rec, chunks, flux, listeProf = [];
  
 // ---------- Syllabes (graphie Turo a Raapoto : macron = voyelle longue ; accent grave = coup de glotte) ----------
 const decoupe = t => (t.normalize('NFC').match(/[fhmnprtv]?[aeiouāēīōūàèìòù]/giu) || [t]);
@@ -65,9 +68,34 @@ const noms = c => c.audios || [c.audio];
 // ---------- Écrans ----------
 function accueil() {
   app.innerHTML = `<h1>Flash cards · Reo Māòhi</h1>
-  <input id="pn" placeholder="Prénom" autocomplete="given-name"><input id="nm" placeholder="Nom" autocomplete="family-name"><input id="cc" placeholder="Code de classe" autocomplete="off">
-  <div class="row"><button onclick="go('intermediaire')">Intermédiaire</button><button onclick="go('locuteur')">Locuteur</button></div><p id="msg"></p>`;
+  <input id="pn" placeholder="Prénom" autocomplete="given-name"><input id="nm" placeholder="Nom" autocomplete="family-name">
+  <div class="row"><button onclick="go('intermediaire')">Intermédiaire</button><button onclick="go('locuteur')">Locuteur</button></div><p id="msg"></p>
+  <div class="row"><button onclick="prof()">Espace enseignant</button></div>`;
 }
+ 
+// ---------- Espace enseignant ----------
+async function prof() {
+  app.innerHTML = `<h1>Espace enseignant</h1>
+  <div class="row"><button onclick="testerNiveau('intermediaire')">Tester Intermédiaire</button><button onclick="testerNiveau('locuteur')">Tester Locuteur</button></div>
+  <p class="hint">Enregistrements des élèves (les plus récents d'abord)</p><div id="liste">Chargement…</div>
+  <div class="row"><button onclick="accueil()">Retour</button></div>`;
+  try {
+    listeProf = await gs('listeEssais');
+    $('#liste').innerHTML = listeProf.length ? listeProf.map((e, k) => {
+      const p = e.nom.replace(/\.[^.]+$/, '').split('_'); p.pop(); const sc = p.pop(); p.pop(); const c = p.pop();
+      return `<div class="row" style="align-items:center;margin-top:6px"><span style="flex:3">${esc(p.join(' '))} · ${esc(c)} · ${esc(sc)}/100</span><button onclick="ecouteProf(${k},this)">Écouter</button></div>`;
+    }).join('') : 'Aucun enregistrement pour le moment.';
+  } catch (e) { $('#liste').textContent = 'Chargement impossible : ' + e.message; }
+}
+async function ecouteProf(k, b) {
+  b.textContent = '…';
+  const m = await gs('getEssai', listeProf[k].nom).catch(() => null);
+  b.textContent = 'Écouter';
+  if (m) audioEl(m).play();
+}
+function testerNiveau(n) { accueil(); $('#pn').value = 'Enseignant'; $('#nm').value = 'Test'; go(n); }
+ 
+// ---------- Cartes ----------
 const pts = () => tous.reduce((s, c) => s + (prog[c.id] || 0), 0);
 function entete() { // la progression reste affichée et ne baisse jamais (on garde la meilleure note de chaque mot)
   const max = tous.length * 100;
@@ -75,8 +103,7 @@ function entete() { // la progression reste affichée et ne baisse jamais (on ga
 }
 async function go(n) {
   const p = $('#pn').value.trim(), m = $('#nm').value.trim();
-  code = $('#cc').value.trim();
-  if (!p || !m || !code) { $('#msg').textContent = 'Entrez votre prénom, votre nom et le code de classe.'; return; }
+  if (!p || !m) { $('#msg').textContent = 'Entrez votre prénom et votre nom.'; return; }
   eleve = p + '_' + m; niveau = n; $('#msg').textContent = 'Chargement…';
   try { tous = (await gs('getCartes')).filter(c => c.niveau === n); prog = (await gs('getProgression', eleve, n)) || {}; }
   catch (e) { $('#msg').textContent = 'Chargement impossible : ' + e.message; return; }
@@ -249,10 +276,6 @@ function score(x, y) {
   else pros = cl(.7 * rythme + .3 * duree);
   return { phon, pros, d };
 }
-function accueil() {
-  app.innerHTML = `<h1>Flash cards · Reo Māòhi</h1>
-  <input id="pn" placeholder="Prénom" autocomplete="given-name"><input id="nm" placeholder="Nom" autocomplete="family-name"><input id="cc" type="hidden" value="libre">
-  <div class="row"><button onclick="go('intermediaire')">Intermédiaire</button><button onclick="go('locuteur')">Locuteur</button></div><p id="msg"></p>`;
-};
+accueil();
 </script></body></html>
  
