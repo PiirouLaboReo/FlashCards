@@ -249,6 +249,10 @@ function score(x, y) {
   else pros = cl(.7 * rythme + .3 * duree);
   return { phon, pros, d };
 }
-accueil();
+function accueil() {
+  app.innerHTML = `<h1>Flash cards · Reo Māòhi</h1>
+  <input id="pn" placeholder="Prénom" autocomplete="given-name"><input id="nm" placeholder="Nom" autocomplete="family-name"><input id="cc" type="hidden" value="libre">
+  <div class="row"><button onclick="go('intermediaire')">Intermédiaire</button><button onclick="go('locuteur')">Locuteur</button></div><p id="msg"></p>`;
+};
 </script></body></html>
  
