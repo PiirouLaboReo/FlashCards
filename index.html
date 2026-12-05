@@ -1,3 +1,291 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flash cards Reo Māòhi</title>
+<style>
+:root{--bg:#f4f8fa;--fg:#17313f;--card:#fff;--main:#1b6ca8;--ok:#2e8b57;--ko:#c0392b;--mut:#6b7f8c}
+@media(prefers-color-scheme:dark){:root{--bg:#10202a;--fg:#e8f1f6;--card:#1a2f3c;--main:#4aa3dd;--mut:#9fb3c0}}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+#app{max-width:640px;margin:0 auto;padding:16px}
+h1{font-size:1.5rem;text-align:center}
+.carte{background:var(--card);border-radius:14px;padding:16px;margin:12px 0;box-shadow:0 1px 4px #0002}
+input[type=text],input[type=password]{width:100%;padding:12px;margin:6px 0;border:1px solid #8aa;border-radius:8px;font-size:1rem;background:var(--bg);color:var(--fg)}
+button{padding:12px 18px;margin:6px 4px 6px 0;border:0;border-radius:10px;background:var(--main);color:#fff;font-size:1rem;cursor:pointer}
+button.sec{background:var(--mut)} button:disabled{opacity:.5}
+button.rec{background:var(--ko)}
+.err{color:var(--ko)} .ok{color:var(--ok)} .mut{color:var(--mut);font-size:.9rem}
+.mot{font-size:2rem;text-align:center;margin:18px 0}
+img.exo{display:block;max-width:100%;max-height:260px;margin:10px auto;border-radius:10px}
+.barre{height:10px;background:#8883;border-radius:6px;overflow:hidden;margin:4px 0 10px}
+.barre>div{height:100%;background:var(--main)}
+canvas{width:100%;height:150px;background:var(--bg);border-radius:8px}
+.grille{display:flex;flex-wrap:wrap;gap:8px}.grille button{min-width:64px;font-size:1.3rem}
+a{color:var(--main)}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+// ===== LA SEULE CHOSE À MODIFIER : colle ici l'adresse de ton déploiement Apps Script =====
+const URL_SERVEUR = 'COLLE-ICI-L-ADRESSE-DU-SERVEUR';
+// ===========================================================================================
+
+const app = document.getElementById('app');
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const stock = () => localStorage.getItem('jeton') ? localStorage : sessionStorage;
+let jeton = localStorage.getItem('jeton') || sessionStorage.getItem('jeton') || '';
+let role = localStorage.getItem('role') || sessionStorage.getItem('role') || '';
+let moi = {};
+
+async function api(action, data) {
+  const r = await fetch(URL_SERVEUR, {method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'},
+    body:JSON.stringify(Object.assign({action:action, jeton:jeton}, data || {}))});
+  const j = await r.json();
+  if (j.session === false) { deconnexion(); throw new Error(j.erreur); }
+  return j;
+}
+function sauverSession(j, r, durable) {
+  const s = durable ? localStorage : sessionStorage;
+  s.setItem('jeton', j.jeton); s.setItem('role', r); jeton = j.jeton; role = r;
+}
+function deconnexion() {
+  ['jeton','role'].forEach(k => { localStorage.removeItem(k); sessionStorage.removeItem(k); });
+  jeton = ''; role = ''; ecranConnexion();
+}
+const retour = () => '<button class="sec" onclick="accueil()">← Accueil</button>';
+
+/* ---------- CONNEXION ---------- */
+function ecranConnexion(formateur) {
+  app.innerHTML = '<h1>Flash cards Reo Māòhi</h1><div class="carte">' + (formateur
+    ? '<input type="text" id="a" placeholder="Identifiant"><input type="password" id="b" placeholder="Mot de passe">'
+    : '<input type="text" id="a" placeholder="Nom"><input type="text" id="b" placeholder="Prénom"><input type="password" id="c" inputmode="numeric" maxlength="6" placeholder="Code PIN"><label><input type="checkbox" id="s"> Se souvenir de moi</label><br>')
+    + '<button id="go">Se connecter</button><p id="err" class="err"></p><a href="#" id="bas">' + (formateur ? '← Espace élève' : 'Espace formateur') + '</a></div>';
+  document.getElementById('bas').onclick = e => { e.preventDefault(); ecranConnexion(!formateur); };
+  document.getElementById('go').onclick = async () => {
+    const v = id => (document.getElementById(id) || {}).value;
+    const b = document.getElementById('go'); b.disabled = true;
+    try {
+      const j = formateur ? await api('connexionFormateur', {identifiant:v('a'), mdp:v('b')})
+                          : await api('connexion', {nom:v('a'), prenom:v('b'), pin:v('c'), souvenir:document.getElementById('s').checked});
+      if (!j.ok) throw new Error(j.erreur);
+      if (formateur) { sauverSession(j, 'f', false); chargerFormateur(); }
+      else { sauverSession(j, 'e', document.getElementById('s').checked); moi = j; accueil(); }
+    } catch (e) { document.getElementById('err').textContent = e.message; b.disabled = false; }
+  };
+}
+function chargerFormateur() {
+  const s = document.createElement('script'); s.src = 'formateur.js';
+  s.onload = () => Formateur.demarrer({api:api, app:app, esc:esc, deconnexion:deconnexion});
+  s.onerror = () => { app.innerHTML = '<p class="err">Le fichier formateur.js n\'est pas encore installé.</p><button onclick="deconnexion()">Retour</button>'; };
+  document.head.appendChild(s);
+}
+
+/* ---------- ACCUEIL ÉLÈVE ---------- */
+async function accueil() {
+  app.innerHTML = '<p class="mut">Chargement…</p>';
+  try {
+    const t = await api('tableau');
+    if (t.consentement !== undefined) moi.consentement = t.consentement;
+    const s = t.stats, nom = moi.prenom ? ' ' + esc(moi.prenom) : '';
+    let h = '<h1>Ia ora na' + nom + '</h1>';
+    if (!moi.consentement) {
+      h += '<div class="carte"><b>Ta voix</b><p>Pour t\'entraîner, ta voix sera enregistrée et conservée de façon privée. Seul ton formateur pourra l\'écouter. Tu peux la faire supprimer à tout moment.</p><button id="cons">J\'accepte</button></div>';
+    }
+    const barre = (titre, o) => '<div class="carte"><b>' + titre + '</b> <span class="mut">' + o.valides + ' / ' + o.total + ' (' + o.taux + ' %)</span><div class="barre"><div style="width:' + o.taux + '%"></div></div></div>';
+    h += barre('Intermédiaire', s.intermediaire) + barre('Locuteur', s.locuteur);
+    if (t.a_reviser) h += '<p class="mut">' + t.a_reviser + ' carte(s) à réviser</p>';
+    h += '<div class="carte"><button onclick="rappels()">Les Rappels</button><button onclick="exercice(\'intermediaire\')">Intermédiaire</button>'
+       + '<button onclick="exercice(\'locuteur\')">' + (t.locuteur_debloque ? '' : '🔒 ') + 'Locuteur</button></div>'
+       + '<p><button class="sec" onclick="effacer()">Supprimer mes enregistrements</button><button class="sec" onclick="deconnexion()">Se déconnecter</button></p>';
+    app.innerHTML = h;
+    const c = document.getElementById('cons');
+    if (c) c.onclick = async () => { await api('consentement'); moi.consentement = true; accueil(); };
+  } catch (e) { app.innerHTML = '<p class="err">' + esc(e.message) + '</p><button onclick="accueil()">Réessayer</button>'; }
+}
+async function effacer() {
+  if (!confirm('Supprimer tous tes enregistrements vocaux ? Cette action est définitive.')) return;
+  await api('supprimerMesEnregistrements'); alert('C\'est fait.');
+}
+
+/* ---------- RAPPELS ---------- */
+async function rappels() {
+  app.innerHTML = '<p class="mut">Chargement…</p>';
+  const r = await api('cartes', {niveau:'rappels'});
+  const groupes = {};
+  r.cartes.forEach(c => (groupes[c.Theme_ou_Regle_Phonetique || 'Sons'] = groupes[c.Theme_ou_Regle_Phonetique || 'Sons'] || []).push(c));
+  let h = '<h1>Les Rappels</h1>' + retour();
+  Object.keys(groupes).forEach(g => {
+    h += '<div class="carte"><b>' + esc(g) + '</b><div class="grille">';
+    groupes[g].forEach(c => h += '<button data-n="' + esc(c.Nom_Fichier_Audio) + '">' + esc(c.Texte_Reo) + '</button>');
+    h += '</div></div>';
+  });
+  if (!r.cartes.length) h += '<p class="mut">Aucun contenu pour le moment.</p>';
+  app.innerHTML = h;
+  app.querySelectorAll('.grille button').forEach(b => b.onclick = async () => {
+    const m = await api('media', {items:[{niveau:'rappels', type:'audio', nom:b.dataset.n}]});
+    const f = m.fichiers[0];
+    if (f && f.data) new Audio('data:' + f.mime + ';base64,' + f.data).play();
+  });
+}
+
+/* ---------- ANALYSE ACOUSTIQUE (dans le navigateur) ---------- */
+function dtw(a, b) {
+  const n = a.length, m = b.length, D = Array.from({length:n + 1}, () => new Float32Array(m + 1).fill(Infinity));
+  D[0][0] = 0;
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++)
+    D[i][j] = Math.abs(a[i - 1] - b[j - 1]) + Math.min(D[i - 1][j], D[i][j - 1], D[i - 1][j - 1]);
+  return D[n][m] / (n + m);
+}
+function resamp(a, n) {
+  const o = [];
+  for (let i = 0; i < n; i++) { const p = i * (a.length - 1) / (n - 1), i0 = Math.floor(p), f = p - i0;
+    o.push(a[i0] * (1 - f) + a[Math.min(i0 + 1, a.length - 1)] * f); }
+  return o;
+}
+function traits(buf) {
+  const x = buf.getChannelData(0), sr = buf.sampleRate, hop = Math.round(sr * .02), win = Math.round(sr * .04);
+  const dec = Math.max(1, Math.round(sr / 11025)), srd = sr / dec, n = Math.max(0, Math.floor((x.length - win) / hop));
+  const E = [], F = [];
+  for (let i = 0; i < n; i++) { let s2 = 0; for (let k = 0; k < win; k++) s2 += x[i * hop + k] ** 2; E.push(Math.sqrt(s2 / win)); }
+  const mx = Math.max(1e-9, ...E), thr = mx * .08, lmin = Math.floor(srd / 400), lmax = Math.floor(srd / 75);
+  for (let i = 0; i < n; i++) {
+    if (E[i] < thr) { F.push(0); continue; }
+    const m = Math.floor(win / dec), seg = new Float32Array(m);
+    for (let k = 0; k < m; k++) { let a = 0; for (let q = 0; q < dec; q++) a += x[i * hop + k * dec + q]; seg[k] = a / dec; }
+    let r0 = 0; for (let k = 0; k < m; k++) r0 += seg[k] * seg[k];
+    const R = []; let z = -1;
+    for (let l = 1; l <= Math.min(lmax, m - 1); l++) { let r = 0; for (let k = 0; k + l < m; k++) r += seg[k] * seg[k + l]; R[l] = r; if (z < 0 && r < 0) z = l; }
+    let best = 0, bl = 0;
+    if (z > 0) for (let l = Math.max(z, lmin); l < R.length; l++) if (R[l] > best) { best = R[l]; bl = l; }
+    F.push(bl && best / r0 > .4 ? srd / bl : 0);
+  }
+  let a = 0, b = n - 1; while (a < n && E[a] < thr) a++; while (b > a && E[b] < thr) b--;
+  const env = E.slice(a, b + 1).map(v => v / mx), f0 = F.slice(a, b + 1), pauses = [];
+  for (let i = 0; i < env.length;) {
+    if (env[i] < .06) { let j = i; while (j < env.length && env[j] < .06) j++; if (j - i >= 6) pauses.push((i + j) / 2 / env.length); i = j; } else i++;
+  }
+  return {env:env, f0:f0, dur:env.length * .02, pauses:pauses};
+}
+function contour(f0) {
+  const v = f0.filter(x => x > 0); if (v.length < 5) return null;
+  const m = Math.exp(v.reduce((s, x) => s + Math.log(x), 0) / v.length);
+  let last = null; const o = f0.map(x => { if (x > 0) last = 12 * Math.log2(x / m); return last; });
+  const first = o.find(x => x !== null); return o.map(x => x === null ? first : x);
+}
+function comparer(R, S) {
+  const dur = Math.min(R.dur, S.dur) / Math.max(R.dur, S.dur) || 0;
+  const eR = resamp(R.env, 80), eS = resamp(S.env, 80);
+  const rythme = Math.round(.6 * 100 * Math.exp(-dtw(eR, eS) / .2) + .4 * 100 * Math.pow(dur, 1.5));
+  let pauses = 100;
+  if (R.pauses.length || S.pauses.length) {
+    const libre = S.pauses.slice(); let ok = 0;
+    R.pauses.forEach(p => { const i = libre.findIndex(q => Math.abs(q - p) < .1); if (i >= 0) { ok++; libre.splice(i, 1); } });
+    pauses = Math.round(100 * 2 * ok / (R.pauses.length + S.pauses.length));
+  }
+  const cR = contour(R.f0), cS = contour(S.f0);
+  const intonation = cR && cS ? Math.round(100 * Math.exp(-dtw(resamp(cR, 50), resamp(cS, 50)) / 3)) : 50;
+  return {rythme:rythme, pauses:pauses, intonation:intonation, eR:eR, eS:eS, cR:cR && resamp(cR, 50), cS:cS && resamp(cS, 50), pR:R.pauses, pS:S.pauses};
+}
+function tracer(cv, r) {
+  cv.width = 600; cv.height = 160;
+  const g = cv.getContext('2d'), W = 600, bleu = '#1b6ca8', orange = '#e67e22';
+  const ligne = (a, col, y0, h, mn, mx) => { g.strokeStyle = col; g.lineWidth = 2; g.beginPath();
+    a.forEach((v, i) => { const x = i * W / (a.length - 1), y = y0 + h - (v - mn) / (mx - mn || 1) * h; i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); };
+  ligne(r.eR, bleu, 5, 65, 0, 1); ligne(r.eS, orange, 5, 65, 0, 1);
+  if (r.cR && r.cS) { const t = r.cR.concat(r.cS), mn = Math.min(...t), mx = Math.max(...t); ligne(r.cR, bleu, 90, 60, mn, mx); ligne(r.cS, orange, 90, 60, mn, mx); }
+  r.pR.forEach(p => { g.fillStyle = bleu; g.fillRect(p * W - 2, 72, 4, 8); });
+  r.pS.forEach(p => { g.fillStyle = orange; g.fillRect(p * W - 2, 80, 4, 8); });
+}
+
+/* ---------- EXERCICE (Intermédiaire / Locuteur) ---------- */
+let _ctx = null;
+const ctxAudio = () => _ctx || (_ctx = new (window.AudioContext || window.webkitAudioContext)());
+const dataUrl = f => 'data:' + f.mime + ';base64,' + f.data;
+async function decoder(f) {
+  const bin = atob(f.data), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return ctxAudio().decodeAudioData(u.buffer);
+}
+const etat = {};
+async function exercice(niveau) {
+  app.innerHTML = '<p class="mut">Chargement…</p>';
+  const r = await api('cartes', {niveau:niveau});
+  if (!r.ok) { app.innerHTML = '<p class="err">' + esc(r.erreur) + '</p>' + retour(); return; }
+  if (!r.cartes.length) { app.innerHTML = '<div class="carte"><b>Bravo !</b><p>Il n\'y a plus rien à faire pour le moment. Reviens plus tard pour les révisions.</p></div>' + retour(); return; }
+  const c = r.cartes[0];
+  const items = [];
+  if (c.Nom_Fichier_Image) items.push({niveau:niveau, type:'image', nom:c.Nom_Fichier_Image});
+  if (c.Nom_Fichier_Audio) items.push({niveau:niveau, type:'audio', nom:c.Nom_Fichier_Audio, carte_id:c.ID});
+  const m = items.length ? await api('media', {items:items}) : {fichiers:[]};
+  const img = m.fichiers.find(f => f.data && f.mime.indexOf('image') === 0), aud = m.fichiers.find(f => f.data && f.mime.indexOf('audio') === 0);
+  etat.carte = c; etat.niveau = niveau; etat.ref = aud;
+  let h = '<h1>' + (niveau === 'locuteur' ? 'Locuteur' : 'Intermédiaire') + '</h1>' + retour() + '<div class="carte">';
+  if (img) h += '<img class="exo" src="' + dataUrl(img) + '"><p class="mut" style="text-align:center">Nomme ce que tu vois</p><div class="mot" id="rep" hidden>' + esc(c.Texte_Reo) + '</div>';
+  else h += '<div class="mot">' + esc(c.Texte_Reo) + '</div>';
+  h += '<p class="mut">Entraîne-toi à lire à voix haute, puis enregistre-toi.</p>'
+     + '<button id="rec" class="rec">● Enregistrer</button><span id="etat" class="mut"></span><div id="res"></div></div>';
+  app.innerHTML = h;
+  if (!aud) document.getElementById('etat').textContent = ' (audio modèle manquant : demande à ton formateur)';
+  document.getElementById('rec').onclick = enregistrer;
+}
+async function enregistrer() {
+  const b = document.getElementById('rec'), et = document.getElementById('etat');
+  if (etat.mr && etat.mr.state === 'recording') { etat.mr.stop(); return; }
+  if (!etat.ref) { et.textContent = ' Audio modèle manquant.'; return; }
+  let flux;
+  try { flux = await navigator.mediaDevices.getUserMedia({audio:true}); }
+  catch (e) { et.textContent = ' Micro refusé : autorise le micro dans ton navigateur puis recommence.'; return; }
+  const morceaux = [], mr = new MediaRecorder(flux);
+  etat.mr = mr;
+  mr.ondataavailable = e => morceaux.push(e.data);
+  mr.onstop = () => { flux.getTracks().forEach(t => t.stop()); b.textContent = '● Recommencer'; et.textContent = ''; envoyerEssai(new Blob(morceaux, {type:mr.mimeType || 'audio/webm'})); };
+  mr.start(); b.textContent = '■ Arrêter'; et.textContent = ' Enregistrement…';
+}
+async function envoyerEssai(blob, auto, rejouer) {
+  const res = document.getElementById('res'), c = etat.carte;
+  res.innerHTML = '<p class="mut">Analyse en cours…</p>';
+  try {
+    if (!auto && !rejouer) {
+      const buf = await ctxAudio().decodeAudioData(await blob.arrayBuffer());
+      etat.cmp = comparer(traits(await decoder(etat.ref)), traits(buf));
+      etat.blob = blob;
+      etat.b64 = await new Promise(ok => { const fr = new FileReader(); fr.onload = () => ok(fr.result.split(',')[1]); fr.readAsDataURL(blob); });
+    }
+    const q = etat.cmp, j = await api('essai', {carte_id:c.ID, audio:etat.b64, mime:etat.blob.type, rythme:q.rythme, pauses:q.pauses, intonation:q.intonation, auto_validation:!!auto});
+    if (j.consentement === false) {
+      res.innerHTML = '<p>Pour enregistrer ta voix, ton accord est nécessaire : elle reste privée et seul ton formateur peut l\'écouter.</p><button id="oui">J\'accepte</button>';
+      document.getElementById('oui').onclick = async () => { await api('consentement'); moi.consentement = true; envoyerEssai(null, false, true); };
+      return;
+    }
+    if (!j.ok) { res.innerHTML = '<p class="err">' + esc(j.erreur) + '</p>'; return; }
+    const fin = j.reussi || j.auto_validee || j.echec_definitif;
+    let h = '<h2 class="' + (j.reussi || j.auto_validee ? 'ok' : 'err') + '">' + (j.auto_validee ? 'Auto-validé' : j.reussi ? 'Réussi ! ' : 'Pas encore… ') + j.score + ' / 100</h2>'
+          + '<p class="mut">Seuil : ' + j.seuil + '</p>';
+    [['Rythme', j.detail.rythme], ['Pauses', j.detail.pauses], ['Intonation', j.detail.intonation]].forEach(x =>
+      h += x[0] + ' : ' + x[1] + '<div class="barre"><div style="width:' + x[1] + '%"></div></div>');
+    h += '<canvas id="cv"></canvas><p class="mut">Bleu : le modèle · Orange : toi. En haut le rythme, en bas la mélodie.</p>'
+       + '<p><b>Écoute le modèle :</b></p><audio controls src="' + dataUrl(etat.ref) + '" style="width:100%"></audio>';
+    if (!j.reussi && !j.auto_validee && etat.niveau === 'locuteur' && !auto)
+      h += '<p>Après avoir écouté, tu estimes avoir bien dit la phrase ?</p><button id="av" class="sec">Je m\'auto-valide</button>';
+    if (!fin) h += '<p>Il te reste ' + j.essais_restants + ' essai(s). Réécoute le modèle et recommence.</p>';
+    else h += '<button onclick="exercice(\'' + etat.niveau + '\')">Suivant →</button>';
+    if (j.echec_definitif) h += '<p class="mut">Cette carte reviendra plus tard' + (j.similaire ? ', avec un mot proche' : '') + '.</p>';
+    res.innerHTML = h;
+    const rep = document.getElementById('rep'); if (rep && fin) rep.hidden = false;
+    tracer(document.getElementById('cv'), q);
+    const av = document.getElementById('av'); if (av) av.onclick = () => envoyerEssai(null, true);
+  } catch (e) { res.innerHTML = '<p class="err">Erreur : ' + esc(e.message) + '</p>'; }
+}
+
+/* ---------- DÉMARRAGE ---------- */
+if (jeton && role === 'f') chargerFormateur();
+else if (jeton) { accueil(); }
+else ecranConnexion();
+</script>
+</body>
+</html>
 /* FLASHCARDS REO MĀÒHI — formateur.js (PARTIE 3 : espace formateur)
    À mettre dans le même dossier que index.html. Rien à modifier. */
 var Formateur = (function () {
