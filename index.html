@@ -1,417 +1,34 @@
-/* FLASHCARDS REO MĀÒHI — Code.gs (PARTIE 1 : le serveur) */
-
-// ===== LA SEULE CHOSE À MODIFIER =====
-const IDENTIFIANT_FORMATEUR  = 'formateur';
-const MOT_DE_PASSE_FORMATEUR = 'T3v4itoA#';
-// =====================================
-
-const NOM_DOSSIER_PARENT = 'Flashcards';
-const NOM_BASE = 'Flashcards_Reo_Base';
-const BOITES_JOURS = [0, 1, 3, 7, 14, 30];
-const FEUILLES = {
-  Eleves: ['id','nom','prenom','pin_hash','sel','actif','tentatives','verrou_jusqua','consentement','cree'],
-  Cartes: ['ID','Niveau','Texte_Reo','Decoupage_Syllabique','Nom_Fichier_Audio','Nom_Fichier_Image','Niveau_Difficulte','Theme_ou_Regle_Phonetique'],
-  Progression: ['eleve_id','carte_id','statut','essais','boite','prochaine','meilleur_score','date_validation'],
-  Essais: ['id','eleve_id','carte_id','date','score','rythme','pauses','intonation','fichier_id','reussi','auto_validee'],
-  Config: ['cle','valeur']
-};
-const DEFAUTS = { seuil:70, poids_rythme:40, poids_pauses:30, poids_intonation:30, essais_max:3,
-                  deblocage_locuteur:80, conservation_jours:365, tentatives_max:5 };
-
-/* ---------- INSTALLATION : à lancer UNE SEULE FOIS ---------- */
-function setup() {
-  const p = parent_();
-  ['rappels','sons_base','enregistrements_eleves'].forEach(n => sous_(p, n, true));
-  const inter = sous_(p, 'intermédiaire', true); sous_(inter, 'mots', true); sous_(inter, 'image', true);
-  const loc = sous_(p, 'locuteur', true); sous_(loc, 'phrases', true);
-  Object.keys(FEUILLES).forEach(feuille_);
-  const deja = lignes_('Config').map(r => r.cle);
-  Object.keys(DEFAUTS).forEach(k => { if (deja.indexOf(k) < 0) ajouter_('Config', {cle:k, valeur:DEFAUTS[k]}); });
-  const ss = base_();
-  ['Feuille 1','Sheet1'].forEach(n => { const s = ss.getSheetByName(n); if (s && ss.getSheets().length > 1) ss.deleteSheet(s); });
-  ScriptApp.getProjectTriggers().forEach(t => { if (t.getHandlerFunction() === 'purger') ScriptApp.deleteTrigger(t); });
-  ScriptApp.newTrigger('purger').timeBased().everyDays(1).atHour(3).create();
-  Logger.log('Installation terminée : dossiers et base créés dans "Flashcards".');
-}
-
-/* ---------- OUTILS ---------- */
-let _ss = null;
-const props_ = () => PropertiesService.getScriptProperties();
-const maintenant_ = () => new Date().toISOString();
-const plusJours_ = n => new Date(Date.now() + n * 86400000).toISOString();
-const ts_ = v => (v instanceof Date ? v.getTime() : new Date(v).getTime());
-const norm_ = s => String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-const nfc_ = s => String(s == null ? '' : s).normalize('NFC').trim();
-const asciiOk_ = s => /^[A-Za-z0-9_.-]+$/.test(String(s));
-const b64_ = bytes => Utilities.base64EncodeWebSafe(bytes);
-
-function secret_() {
-  let s = props_().getProperty('SECRET');
-  if (!s) { s = Utilities.getUuid() + Utilities.getUuid(); props_().setProperty('SECRET', s); }
-  return s;
-}
-function hash_(txt, sel) {
-  let h = sel + txt + secret_();
-  for (let i = 0; i < 50; i++) h = b64_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, h + sel));
-  return 'h:' + h;
-}
-function jeton_(role, id, heures) {
-  const p = Utilities.base64EncodeWebSafe(JSON.stringify({r:role, i:id, e:Date.now() + heures * 3600000}), Utilities.Charset.UTF_8);
-  return p + '.' + b64_(Utilities.computeHmacSha256Signature(p, secret_()));
-}
-function lireJeton_(j) {
-  try {
-    const [p, sig] = String(j).split('.');
-    if (b64_(Utilities.computeHmacSha256Signature(p, secret_())) !== sig) return null;
-    const d = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(p)).getDataAsString());
-    return d.e > Date.now() ? d : null;
-  } catch (e) { return null; }
-}
-
-/* ---------- BASE (Google Sheets) ---------- */
-function parent_() {
-  const it = DriveApp.getFoldersByName(NOM_DOSSIER_PARENT);
-  if (!it.hasNext()) throw new Error('Dossier "' + NOM_DOSSIER_PARENT + '" introuvable dans votre Drive');
-  return it.next();
-}
-function base_() {
-  if (_ss) return _ss;
-  const id = props_().getProperty('BASE_ID');
-  if (id) { _ss = SpreadsheetApp.openById(id); return _ss; }
-  _ss = SpreadsheetApp.create(NOM_BASE);
-  props_().setProperty('BASE_ID', _ss.getId());
-  DriveApp.getFileById(_ss.getId()).moveTo(parent_());
-  return _ss;
-}
-function feuille_(nom) {
-  const ss = base_();
-  let sh = ss.getSheetByName(nom);
-  if (!sh) { sh = ss.insertSheet(nom); sh.appendRow(FEUILLES[nom]); sh.setFrozenRows(1); }
-  return sh;
-}
-function lignes_(nom) {
-  const v = feuille_(nom).getDataRange().getValues();
-  const e = v.shift();
-  return v.map((r, i) => { const o = {_l: i + 2}; e.forEach((k, j) => o[k] = r[j]); return o; });
-}
-function ajouter_(nom, o) { feuille_(nom).appendRow(FEUILLES[nom].map(k => o[k] === undefined ? '' : o[k])); }
-function maj_(nom, ligne, o) {
-  const sh = feuille_(nom);
-  FEUILLES[nom].forEach((k, j) => { if (o[k] !== undefined) sh.getRange(ligne, j + 1).setValue(o[k]); });
-}
-function config_() {
-  const c = Object.assign({}, DEFAUTS);
-  lignes_('Config').forEach(r => { if (r.cle) c[r.cle] = isNaN(Number(r.valeur)) ? r.valeur : Number(r.valeur); });
-  return c;
-}
-
-/* ---------- DOSSIERS & FICHIERS DRIVE ---------- */
-function sous_(parent, nom, creer) {
-  const it = parent.getFolders();
-  while (it.hasNext()) { const f = it.next(); if (norm_(f.getName()) === norm_(nom)) return f; }
-  return creer ? parent.createFolder(nom) : null;
-}
-function dossier_(niveau, type, creer) {
-  const n = norm_(niveau), p = parent_();
-  let chemin;
-  if (type === 'enregistrement') chemin = ['enregistrements_eleves'];
-  else if (type === 'sons_base') chemin = ['sons_base'];
-  else if (n === 'rappels') chemin = ['rappels'];
-  else if (n === 'intermediaire') chemin = ['intermédiaire', type === 'image' ? 'image' : 'mots'];
-  else chemin = ['locuteur', 'phrases'];
-  let d = p;
-  for (const c of chemin) { d = sous_(d, c, creer); if (!d) return null; }
-  return d;
-}
-function lireMedia_(niveau, type, nom) {
-  if (!asciiOk_(nom)) return null;
-  const d = dossier_(niveau, type, false);
-  if (!d) return null;
-  const it = d.getFilesByName(nom);
-  if (!it.hasNext()) return null;
-  const b = it.next().getBlob();
-  return {nom: nom, mime: b.getContentType(), data: Utilities.base64Encode(b.getBytes())};
-}
-
-/* ---------- POINT D'ENTRÉE ---------- */
-function doGet() { return ContentService.createTextOutput('Serveur Flashcards Reo : OK'); }
-function doPost(e) {
-  let rep;
-  const verrou = LockService.getScriptLock();
-  try {
-    verrou.waitLock(30000);
-    rep = routeur_(JSON.parse(e.postData.contents));
-  } catch (err) { rep = {ok:false, erreur:String(err.message || err)}; }
-  finally { try { verrou.releaseLock(); } catch (x) {} }
-  return ContentService.createTextOutput(JSON.stringify(rep)).setMimeType(ContentService.MimeType.JSON);
-}
-function routeur_(d) {
-  if (d.action === 'connexion') return connexion_(d);
-  if (d.action === 'connexionFormateur') return connexionFormateur_(d);
-  const j = lireJeton_(d.jeton);
-  if (!j) return {ok:false, session:false, erreur:'Session expirée, reconnectez-vous'};
-  const table = j.r === 'f' ? FORMATEUR : ELEVE;
-  const f = table[d.action];
-  if (!f) return {ok:false, erreur:'Action inconnue : ' + d.action};
-  return f(d, j.i);
-}
-
-/* ---------- CONNEXION ---------- */
-function connexion_(d) {
-  const cfg = config_(), pin = String(d.pin || '');
-  const cands = lignes_('Eleves').filter(r => norm_(r.nom) === norm_(d.nom) && norm_(r.prenom) === norm_(d.prenom));
-  const maintenantMs = Date.now();
-  if (cands.length && cands.every(r => r.verrou_jusqua && ts_(r.verrou_jusqua) > maintenantMs))
-    return {ok:false, erreur:'Trop d\'essais. Réessayez dans quelques minutes.'};
-  for (const r of cands) {
-    if (String(r.actif) !== 'false' && r.pin_hash === hash_(pin, r.sel)) {
-      maj_('Eleves', r._l, {tentatives:0, verrou_jusqua:''});
-      return {ok:true, jeton:jeton_('e', r.id, d.souvenir ? 24 * 90 : 12), prenom:r.prenom, nom:r.nom, consentement:!!r.consentement};
-    }
-  }
-  cands.forEach(r => {
-    const t = (Number(r.tentatives) || 0) + 1;
-    maj_('Eleves', r._l, {tentatives: t >= cfg.tentatives_max ? 0 : t,
-                         verrou_jusqua: t >= cfg.tentatives_max ? new Date(Date.now() + 15 * 60000).toISOString() : ''});
-  });
-  return {ok:false, erreur:'Nom, prénom ou code PIN incorrect'};
-}
-function connexionFormateur_(d) {
-  const P = props_(), maintenantMs = Date.now();
-  if (Number(P.getProperty('F_VERROU') || 0) > maintenantMs) return {ok:false, erreur:'Trop d\'essais. Réessayez plus tard.'};
-  if (d.identifiant === IDENTIFIANT_FORMATEUR && d.mdp === MOT_DE_PASSE_FORMATEUR && MOT_DE_PASSE_FORMATEUR !== 'CHANGEZ-MOI-ICI') {
-    P.setProperty('F_ECHECS', '0');
-    return {ok:true, jeton:jeton_('f', 'formateur', 8)};
-  }
-  const n = Number(P.getProperty('F_ECHECS') || 0) + 1;
-  P.setProperty('F_ECHECS', String(n >= 5 ? 0 : n));
-  if (n >= 5) P.setProperty('F_VERROU', String(maintenantMs + 15 * 60000));
-  return {ok:false, erreur:'Identifiant ou mot de passe incorrect'};
-}
-
-/* ---------- ACTIONS ÉLÈVE ---------- */
-const ELEVE = { consentement:consentement_, tableau:tableau_, cartes:cartesEleve_, media:media_, essai:essai_, supprimerMesEnregistrements:supprimerMesEnregistrements_ };
-
-function eleve_(id) { return lignes_('Eleves').find(r => r.id === id); }
-function consentement_(d, id) { maj_('Eleves', eleve_(id)._l, {consentement: maintenant_()}); return {ok:true}; }
-const estValide_ = s => s === 'valide' || s === 'auto_validee';
-
-function stats_(id) {
-  const cartes = lignes_('Cartes'), prog = lignes_('Progression').filter(p => p.eleve_id === id);
-  const parCarte = {}; prog.forEach(p => parCarte[p.carte_id] = p);
-  const out = {intermediaire:{total:0, valides:0}, locuteur:{total:0, valides:0}, par_regle:{}};
-  cartes.forEach(c => {
-    const n = norm_(c.Niveau), p = parCarte[c.ID];
-    if (out[n] && n !== 'par_regle') { out[n].total++; if (p && estValide_(p.statut)) out[n].valides++; }
-    if (p && c.Theme_ou_Regle_Phonetique) {
-      const r = out.par_regle[c.Theme_ou_Regle_Phonetique] = out.par_regle[c.Theme_ou_Regle_Phonetique] || {valides:0, echecs:0};
-      if (estValide_(p.statut)) r.valides++; else if (p.statut === 'echec') r.echecs++;
-    }
-  });
-  ['intermediaire', 'locuteur'].forEach(n => out[n].taux = out[n].total ? Math.round(100 * out[n].valides / out[n].total) : 0);
-  return out;
-}
-function tableau_(d, id) {
-  const cfg = config_(), s = stats_(id), now = Date.now();
-  const aReviser = lignes_('Progression').filter(p => p.eleve_id === id && p.prochaine && ts_(p.prochaine) <= now).length;
-  return {ok:true, consentement:!!eleve_(id).consentement, stats:s, a_reviser:aReviser, locuteur_debloque: s.intermediaire.taux >= cfg.deblocage_locuteur,
-          config:{seuil:cfg.seuil, poids_rythme:cfg.poids_rythme, poids_pauses:cfg.poids_pauses,
-                  poids_intonation:cfg.poids_intonation, essais_max:cfg.essais_max, deblocage_locuteur:cfg.deblocage_locuteur}};
-}
-function cartesEleve_(d, id) {
-  const niveau = norm_(d.niveau), cfg = config_();
-  const liste = lignes_('Cartes').filter(c => norm_(c.Niveau) === niveau).map(c => ({
-    ID:c.ID, Texte_Reo:c.Texte_Reo, Decoupage_Syllabique:c.Decoupage_Syllabique, Nom_Fichier_Audio:c.Nom_Fichier_Audio,
-    Nom_Fichier_Image:c.Nom_Fichier_Image, Niveau_Difficulte:c.Niveau_Difficulte, Theme_ou_Regle_Phonetique:c.Theme_ou_Regle_Phonetique}));
-  if (niveau === 'rappels') return {ok:true, cartes:liste};
-  if (niveau === 'locuteur' && stats_(id).intermediaire.taux < cfg.deblocage_locuteur)
-    return {ok:false, verrouille:true, erreur:'Niveau Locuteur verrouillé : validez d\'abord ' + cfg.deblocage_locuteur + ' % des cartes Intermédiaire.'};
-  const prog = {}; lignes_('Progression').filter(p => p.eleve_id === id).forEach(p => prog[p.carte_id] = p);
-  const now = Date.now(), res = [];
-  liste.forEach(c => {
-    const p = prog[c.ID];
-    let prio;
-    if (!p) prio = 1;
-    else if (p.prochaine && ts_(p.prochaine) <= now) prio = estValide_(p.statut) ? 2 : 0;
-    else return;
-    res.push(Object.assign(c, {statut:p ? p.statut : 'nouveau', priorite:prio}));
-  });
-  res.sort((a, b) => a.priorite - b.priorite || a.Niveau_Difficulte - b.Niveau_Difficulte);
-  return {ok:true, cartes:res};
-}
-function media_(d, id) {
-  const items = (d.items || []).slice(0, 25);
-  const sorties = items.map(it => {
-    return lireMedia_(it.niveau, it.type, it.nom) || {nom:it.nom, absent:true};
-  });
-  return {ok:true, fichiers:sorties};
-}
-function essai_(d, id) {
-  const el = eleve_(id), cfg = config_();
-  if (!el.consentement) return {ok:false, consentement:false, erreur:'Consentement requis pour enregistrer votre voix'};
-  const carte = lignes_('Cartes').find(c => c.ID === d.carte_id);
-  const niveau = carte ? norm_(carte.Niveau) : '';
-  if (niveau !== 'intermediaire' && niveau !== 'locuteur') return {ok:false, erreur:'Carte inconnue'};
-  if (!d.audio || d.audio.length > 7000000) return {ok:false, erreur:'Enregistrement absent ou trop long'};
-  const cl = v => Math.max(0, Math.min(100, Number(v) || 0));
-  const r = cl(d.rythme), pa = cl(d.pauses), i = cl(d.intonation);
-  const somme = (cfg.poids_rythme + cfg.poids_pauses + cfg.poids_intonation) || 1;
-  const score = Math.round((r * cfg.poids_rythme + pa * cfg.poids_pauses + i * cfg.poids_intonation) / somme);
-  const reussi = score >= cfg.seuil;
-  const auto = !reussi && niveau === 'locuteur' && d.auto_validation === true; // jamais pour l'Intermédiaire
-  const ext = ({'audio/webm':'webm', 'audio/mp4':'m4a', 'audio/ogg':'ogg', 'audio/wav':'wav'})[String(d.mime).split(';')[0]] || 'bin';
-  const dossier = sous_(dossier_('', 'enregistrement', true), id, true);
-  const fichier = dossier.createFile(Utilities.newBlob(Utilities.base64Decode(d.audio), String(d.mime).split(';')[0], d.carte_id + '_' + Date.now() + '.' + ext));
-  ajouter_('Essais', {id:Utilities.getUuid(), eleve_id:id, carte_id:carte.ID, date:maintenant_(), score:score, rythme:r, pauses:pa,
-                      intonation:i, fichier_id:fichier.getId(), reussi:reussi, auto_validee:auto});
-  const pr = lignes_('Progression').find(p => p.eleve_id === id && p.carte_id === carte.ID);
-  let u, echecDef = false;
-  if (reussi || auto) {
-    const b = Math.min(5, (pr ? Number(pr.boite) || 0 : 0) + 1);
-    u = {statut:auto ? 'auto_validee' : 'valide', essais:0, boite:b, prochaine:plusJours_(BOITES_JOURS[b]), date_validation:maintenant_()};
-  } else {
-    const n = (pr ? Number(pr.essais) || 0 : 0) + 1;
-    echecDef = n >= cfg.essais_max;
-    u = echecDef ? {statut:'echec', essais:0, boite:1, prochaine:plusJours_(1)} : {statut:'en_cours', essais:n, boite:pr ? pr.boite : 1, prochaine:maintenant_()};
-  }
-  u.meilleur_score = Math.max(score, pr ? Number(pr.meilleur_score) || 0 : 0);
-  if (pr) maj_('Progression', pr._l, u); else ajouter_('Progression', Object.assign({eleve_id:id, carte_id:carte.ID}, u));
-  let similaire = null;
-  if (echecDef || (!reussi && !auto)) {
-    const vus = {}; lignes_('Progression').filter(p => p.eleve_id === id && estValide_(p.statut)).forEach(p => vus[p.carte_id] = 1);
-    const sim = lignes_('Cartes').filter(c => norm_(c.Niveau) === niveau && c.ID !== carte.ID && !vus[c.ID] &&
-      c.Theme_ou_Regle_Phonetique && c.Theme_ou_Regle_Phonetique === carte.Theme_ou_Regle_Phonetique)
-      .sort((a, b) => Math.abs(a.Niveau_Difficulte - carte.Niveau_Difficulte) - Math.abs(b.Niveau_Difficulte - carte.Niveau_Difficulte))[0];
-    similaire = sim ? sim.ID : null;
-  }
-  return {ok:true, score:score, detail:{rythme:r, pauses:pa, intonation:i}, seuil:cfg.seuil, reussi:reussi, auto_validee:auto,
-          statut:u.statut, essais_restants:echecDef || reussi || auto ? 0 : cfg.essais_max - u.essais,
-          echec_definitif:echecDef, modele_debloque:true, similaire:similaire};
-}
-function supprimerMesEnregistrements_(d, id) {
-  const base = dossier_('', 'enregistrement', false), f = base ? sous_(base, id, false) : null;
-  if (f) f.setTrashed(true);
-  lignes_('Essais').filter(e => e.eleve_id === id).forEach(e => maj_('Essais', e._l, {fichier_id:''}));
-  return {ok:true};
-}
-function purger() {
-  const limite = Date.now() - config_().conservation_jours * 86400000;
-  lignes_('Essais').forEach(e => {
-    if (e.fichier_id && ts_(e.date) < limite) {
-      try { DriveApp.getFileById(e.fichier_id).setTrashed(true); } catch (x) {}
-      maj_('Essais', e._l, {fichier_id:''});
-    }
-  });
-}
-
-/* ---------- ACTIONS FORMATEUR ---------- */
-const FORMATEUR = { media:media_, eleves:eleves_, creerEleve:creerEleve_, majEleve:majEleve_, progression:progression_, essais:essaisF_, audioEssai:audioEssai_,
-  cartes:cartesF_, sauverCarte:sauverCarte_, supprimerCarte:supprimerCarte_, televerser:televerser_, config:configF_, exporterCsv:exporterCsv_, importerCsv:importerCsv_ };
-
-function eleves_() {
-  return {ok:true, eleves:lignes_('Eleves').map(r => ({id:r.id, nom:r.nom, prenom:r.prenom, actif:String(r.actif) !== 'false', consentement:!!r.consentement, stats:stats_(r.id)}))};
-}
-function creerEleve_(d) {
-  if (!/^(\d{4}|\d{6})$/.test(String(d.pin))) return {ok:false, erreur:'Le PIN doit avoir 4 ou 6 chiffres'};
-  if (!nfc_(d.nom) || !nfc_(d.prenom)) return {ok:false, erreur:'Nom et prénom requis'};
-  const sel = Utilities.getUuid(), id = 'E' + Utilities.getUuid().slice(0, 8);
-  ajouter_('Eleves', {id:id, nom:nfc_(d.nom), prenom:nfc_(d.prenom), pin_hash:hash_(String(d.pin), sel), sel:sel, actif:true, tentatives:0, cree:maintenant_()});
-  return {ok:true, id:id};
-}
-function majEleve_(d) {
-  const r = eleve_(d.id);
-  if (!r) return {ok:false, erreur:'Élève introuvable'};
-  const u = {};
-  if (d.actif !== undefined) u.actif = !!d.actif;
-  if (d.nom) u.nom = nfc_(d.nom);
-  if (d.prenom) u.prenom = nfc_(d.prenom);
-  if (d.nouveau_pin) {
-    if (!/^(\d{4}|\d{6})$/.test(String(d.nouveau_pin))) return {ok:false, erreur:'Le PIN doit avoir 4 ou 6 chiffres'};
-    u.sel = Utilities.getUuid(); u.pin_hash = hash_(String(d.nouveau_pin), u.sel); u.tentatives = 0; u.verrou_jusqua = '';
-  }
-  maj_('Eleves', r._l, u);
-  return {ok:true};
-}
-function progression_(d) {
-  const cartes = {}; lignes_('Cartes').forEach(c => cartes[c.ID] = c);
-  const prog = lignes_('Progression').filter(p => p.eleve_id === d.id).map(p => ({carte_id:p.carte_id, texte:cartes[p.carte_id] ? cartes[p.carte_id].Texte_Reo : '',
-    regle:cartes[p.carte_id] ? cartes[p.carte_id].Theme_ou_Regle_Phonetique : '', statut:p.statut, meilleur_score:p.meilleur_score, prochaine:p.prochaine}));
-  return {ok:true, stats:stats_(d.id), progression:prog};
-}
-function essaisF_(d) {
-  let l = lignes_('Essais');
-  if (d.eleve_id) l = l.filter(e => e.eleve_id === d.eleve_id);
-  if (d.carte_id) l = l.filter(e => e.carte_id === d.carte_id);
-  if (d.auto_validees) l = l.filter(e => String(e.auto_validee) === 'true');
-  return {ok:true, essais:l.slice(-200).reverse().map(e => ({id:e.id, eleve_id:e.eleve_id, carte_id:e.carte_id, date:e.date, score:e.score,
-    reussi:e.reussi, auto_validee:e.auto_validee, fichier_id:e.fichier_id}))};
-}
-function audioEssai_(d) {
-  const e = lignes_('Essais').find(x => x.fichier_id === d.fichier_id);
-  if (!e) return {ok:false, erreur:'Enregistrement introuvable'};
-  const b = DriveApp.getFileById(d.fichier_id).getBlob();
-  return {ok:true, mime:b.getContentType(), data:Utilities.base64Encode(b.getBytes())};
-}
-function cartesF_() { return {ok:true, cartes:lignes_('Cartes').map(c => { delete c._l; return c; })}; }
-function sauverCarte_(d) {
-  const c = d.carte || {}, niveau = norm_(c.Niveau);
-  if (!asciiOk_(c.ID || '')) return {ok:false, erreur:'ID invalide (lettres, chiffres, _ - . uniquement)'};
-  if (['rappels', 'intermediaire', 'locuteur'].indexOf(niveau) < 0) return {ok:false, erreur:'Niveau invalide'};
-  for (const k of ['Nom_Fichier_Audio', 'Nom_Fichier_Image'])
-    if (c[k] && !asciiOk_(c[k])) return {ok:false, erreur:k + ' : ASCII uniquement, sans espace ni diacritique'};
-  const o = {ID:c.ID, Niveau:niveau, Texte_Reo:nfc_(c.Texte_Reo), Decoupage_Syllabique:nfc_(c.Decoupage_Syllabique), Nom_Fichier_Audio:c.Nom_Fichier_Audio || '',
-    Nom_Fichier_Image:c.Nom_Fichier_Image || '', Niveau_Difficulte:Math.max(1, Math.min(10, Number(c.Niveau_Difficulte) || 1)), Theme_ou_Regle_Phonetique:nfc_(c.Theme_ou_Regle_Phonetique)};
-  const ex = lignes_('Cartes').find(x => x.ID === c.ID);
-  if (ex) maj_('Cartes', ex._l, o); else ajouter_('Cartes', o);
-  return {ok:true};
-}
-function supprimerCarte_(d) {
-  const ex = lignes_('Cartes').find(x => x.ID === d.id);
-  if (ex) feuille_('Cartes').deleteRow(ex._l);
-  return {ok:true};
-}
-function televerser_(d) {
-  if (!asciiOk_(d.nom || '')) return {ok:false, erreur:'Nom de fichier : ASCII uniquement, sans espace'};
-  const dos = dossier_(d.niveau, d.type, true);
-  const it = dos.getFilesByName(d.nom); while (it.hasNext()) it.next().setTrashed(true);
-  dos.createFile(Utilities.newBlob(Utilities.base64Decode(d.data), d.mime, d.nom));
-  return {ok:true};
-}
-function configF_(d) {
-  if (d.valeurs) Object.keys(d.valeurs).forEach(k => {
-    if (!(k in DEFAUTS)) return;
-    const l = lignes_('Config').find(r => r.cle === k);
-    if (l) maj_('Config', l._l, {valeur:d.valeurs[k]}); else ajouter_('Config', {cle:k, valeur:d.valeurs[k]});
-  });
-  return {ok:true, config:config_()};
-}
-
-/* ---------- IMPORT / EXPORT CSV ---------- */
-function exporterCsv_() {
-  const rows = [FEUILLES.Cartes].concat(lignes_('Cartes').map(c => FEUILLES.Cartes.map(k => c[k])));
-  return {ok:true, csv:rows.map(r => r.map(v => { v = String(v == null ? '' : v); return /[",;\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }).join(',')).join('\n')};
-}
-function importerCsv_(d) {
-  const t = String(d.csv).replace(/^\uFEFF/, ''), sep = (t.split('\n')[0].indexOf(';') >= 0) ? ';' : ',';
-  const rows = []; let r = [], c = '', q = false;
-  for (let i = 0; i < t.length; i++) {
-    const x = t[i];
-    if (q) { if (x === '"') { if (t[i + 1] === '"') { c += '"'; i++; } else q = false; } else c += x; }
-    else if (x === '"') q = true;
-    else if (x === sep) { r.push(c); c = ''; }
-    else if (x === '\n' || x === '\r') { if (x === '\r' && t[i + 1] === '\n') i++; r.push(c); c = ''; rows.push(r); r = []; }
-    else c += x;
-  }
-  if (c !== '' || r.length) { r.push(c); rows.push(r); }
-  const entete = rows.shift().map(s => s.trim()); let n = 0, erreurs = [];
-  rows.filter(x => x.some(v => v !== '')).forEach((x, i) => {
-    const carte = {}; entete.forEach((k, j) => carte[k] = x[j]);
-    if (!carte.Niveau) carte.Niveau = d.niveau || '';
-    const rep = sauverCarte_({carte:carte});
-    if (rep.ok) n++; else erreurs.push('Ligne ' + (i + 2) + ' : ' + rep.erreur);
-  });
-  return {ok:true, importees:n, erreurs:erreurs};
-}
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flash cards Reo Māòhi</title>
+<style>
+:root{--bg:#f4f8fa;--fg:#17313f;--card:#fff;--main:#1b6ca8;--ok:#2e8b57;--ko:#c0392b;--mut:#6b7f8c}
+@media(prefers-color-scheme:dark){:root{--bg:#10202a;--fg:#e8f1f6;--card:#1a2f3c;--main:#4aa3dd;--mut:#9fb3c0}}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+#app{max-width:640px;margin:0 auto;padding:16px}
+h1{font-size:1.5rem;text-align:center}
+.carte{background:var(--card);border-radius:14px;padding:16px;margin:12px 0;box-shadow:0 1px 4px #0002}
+input[type=text],input[type=password]{width:100%;padding:12px;margin:6px 0;border:1px solid #8aa;border-radius:8px;font-size:1rem;background:var(--bg);color:var(--fg)}
+button{padding:12px 18px;margin:6px 4px 6px 0;border:0;border-radius:10px;background:var(--main);color:#fff;font-size:1rem;cursor:pointer}
+button.sec{background:var(--mut)} button:disabled{opacity:.5}
+button.rec{background:var(--ko)}
+.err{color:var(--ko)} .ok{color:var(--ok)} .mut{color:var(--mut);font-size:.9rem}
+.mot{font-size:2rem;text-align:center;margin:18px 0}
+img.exo{display:block;max-width:100%;max-height:260px;margin:10px auto;border-radius:10px}
+.barre{height:10px;background:#8883;border-radius:6px;overflow:hidden;margin:4px 0 10px}
+.barre>div{height:100%;background:var(--main)}
+canvas{width:100%;height:150px;background:var(--bg);border-radius:8px}
+.grille{display:flex;flex-wrap:wrap;gap:8px}.grille button{min-width:64px;font-size:1.3rem}
+a{color:var(--main)}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
 /* FLASHCARDS REO MĀÒHI — formateur.js (PARTIE 3 : espace formateur)
    À mettre dans le même dossier que index.html. Rien à modifier. */
 var Formateur = (function () {
@@ -580,3 +197,258 @@ var Formateur = (function () {
 
   return {demarrer:demarrer};
 })();
+
+</script>
+<script>
+// ===== LA SEULE CHOSE À MODIFIER : colle ici l'adresse de ton déploiement Apps Script =====
+const URL_SERVEUR = 'COLLE-ICI-L-ADRESSE-DU-SERVEUR';
+// ===========================================================================================
+
+const app = document.getElementById('app');
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const stock = () => localStorage.getItem('jeton') ? localStorage : sessionStorage;
+let jeton = localStorage.getItem('jeton') || sessionStorage.getItem('jeton') || '';
+let role = localStorage.getItem('role') || sessionStorage.getItem('role') || '';
+let moi = {};
+
+async function api(action, data) {
+  const r = await fetch(URL_SERVEUR, {method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'},
+    body:JSON.stringify(Object.assign({action:action, jeton:jeton}, data || {}))});
+  const j = await r.json();
+  if (j.session === false) { deconnexion(); throw new Error(j.erreur); }
+  return j;
+}
+function sauverSession(j, r, durable) {
+  const s = durable ? localStorage : sessionStorage;
+  s.setItem('jeton', j.jeton); s.setItem('role', r); jeton = j.jeton; role = r;
+}
+function deconnexion() {
+  ['jeton','role'].forEach(k => { localStorage.removeItem(k); sessionStorage.removeItem(k); });
+  jeton = ''; role = ''; ecranConnexion();
+}
+const retour = () => '<button class="sec" onclick="accueil()">← Accueil</button>';
+
+/* ---------- CONNEXION ---------- */
+function ecranConnexion(formateur) {
+  app.innerHTML = '<h1>Flash cards Reo Māòhi</h1><div class="carte">' + (formateur
+    ? '<input type="text" id="a" placeholder="Identifiant"><input type="password" id="b" placeholder="Mot de passe">'
+    : '<input type="text" id="a" placeholder="Nom"><input type="text" id="b" placeholder="Prénom"><input type="password" id="c" inputmode="numeric" maxlength="6" placeholder="Code PIN"><label><input type="checkbox" id="s"> Se souvenir de moi</label><br>')
+    + '<button id="go">Se connecter</button><p id="err" class="err"></p><a href="#" id="bas">' + (formateur ? '← Espace élève' : 'Espace formateur') + '</a></div>';
+  document.getElementById('bas').onclick = e => { e.preventDefault(); ecranConnexion(!formateur); };
+  document.getElementById('go').onclick = async () => {
+    const v = id => (document.getElementById(id) || {}).value;
+    const b = document.getElementById('go'); b.disabled = true;
+    try {
+      const j = formateur ? await api('connexionFormateur', {identifiant:v('a'), mdp:v('b')})
+                          : await api('connexion', {nom:v('a'), prenom:v('b'), pin:v('c'), souvenir:document.getElementById('s').checked});
+      if (!j.ok) throw new Error(j.erreur);
+      if (formateur) { sauverSession(j, 'f', false); chargerFormateur(); }
+      else { sauverSession(j, 'e', document.getElementById('s').checked); moi = j; accueil(); }
+    } catch (e) { document.getElementById('err').textContent = e.message; b.disabled = false; }
+  };
+}
+function chargerFormateur() { Formateur.demarrer({api:api, app:app, esc:esc, deconnexion:deconnexion}); }
+
+/* ---------- ACCUEIL ÉLÈVE ---------- */
+async function accueil() {
+  app.innerHTML = '<p class="mut">Chargement…</p>';
+  try {
+    const t = await api('tableau');
+    if (t.consentement !== undefined) moi.consentement = t.consentement;
+    const s = t.stats, nom = moi.prenom ? ' ' + esc(moi.prenom) : '';
+    let h = '<h1>Ia ora na' + nom + '</h1>';
+    if (!moi.consentement) {
+      h += '<div class="carte"><b>Ta voix</b><p>Pour t\'entraîner, ta voix sera enregistrée et conservée de façon privée. Seul ton formateur pourra l\'écouter. Tu peux la faire supprimer à tout moment.</p><button id="cons">J\'accepte</button></div>';
+    }
+    const barre = (titre, o) => '<div class="carte"><b>' + titre + '</b> <span class="mut">' + o.valides + ' / ' + o.total + ' (' + o.taux + ' %)</span><div class="barre"><div style="width:' + o.taux + '%"></div></div></div>';
+    h += barre('Intermédiaire', s.intermediaire) + barre('Locuteur', s.locuteur);
+    if (t.a_reviser) h += '<p class="mut">' + t.a_reviser + ' carte(s) à réviser</p>';
+    h += '<div class="carte"><button onclick="rappels()">Les Rappels</button><button onclick="exercice(\'intermediaire\')">Intermédiaire</button>'
+       + '<button onclick="exercice(\'locuteur\')">' + (t.locuteur_debloque ? '' : '🔒 ') + 'Locuteur</button></div>'
+       + '<p><button class="sec" onclick="effacer()">Supprimer mes enregistrements</button><button class="sec" onclick="deconnexion()">Se déconnecter</button></p>';
+    app.innerHTML = h;
+    const c = document.getElementById('cons');
+    if (c) c.onclick = async () => { await api('consentement'); moi.consentement = true; accueil(); };
+  } catch (e) { app.innerHTML = '<p class="err">' + esc(e.message) + '</p><button onclick="accueil()">Réessayer</button>'; }
+}
+async function effacer() {
+  if (!confirm('Supprimer tous tes enregistrements vocaux ? Cette action est définitive.')) return;
+  await api('supprimerMesEnregistrements'); alert('C\'est fait.');
+}
+
+/* ---------- RAPPELS ---------- */
+async function rappels() {
+  app.innerHTML = '<p class="mut">Chargement…</p>';
+  const r = await api('cartes', {niveau:'rappels'});
+  const groupes = {};
+  r.cartes.forEach(c => (groupes[c.Theme_ou_Regle_Phonetique || 'Sons'] = groupes[c.Theme_ou_Regle_Phonetique || 'Sons'] || []).push(c));
+  let h = '<h1>Les Rappels</h1>' + retour();
+  Object.keys(groupes).forEach(g => {
+    h += '<div class="carte"><b>' + esc(g) + '</b><div class="grille">';
+    groupes[g].forEach(c => h += '<button data-n="' + esc(c.Nom_Fichier_Audio) + '">' + esc(c.Texte_Reo) + '</button>');
+    h += '</div></div>';
+  });
+  if (!r.cartes.length) h += '<p class="mut">Aucun contenu pour le moment.</p>';
+  app.innerHTML = h;
+  app.querySelectorAll('.grille button').forEach(b => b.onclick = async () => {
+    const m = await api('media', {items:[{niveau:'rappels', type:'audio', nom:b.dataset.n}]});
+    const f = m.fichiers[0];
+    if (f && f.data) new Audio('data:' + f.mime + ';base64,' + f.data).play();
+  });
+}
+
+/* ---------- ANALYSE ACOUSTIQUE (dans le navigateur) ---------- */
+function dtw(a, b) {
+  const n = a.length, m = b.length, D = Array.from({length:n + 1}, () => new Float32Array(m + 1).fill(Infinity));
+  D[0][0] = 0;
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++)
+    D[i][j] = Math.abs(a[i - 1] - b[j - 1]) + Math.min(D[i - 1][j], D[i][j - 1], D[i - 1][j - 1]);
+  return D[n][m] / (n + m);
+}
+function resamp(a, n) {
+  const o = [];
+  for (let i = 0; i < n; i++) { const p = i * (a.length - 1) / (n - 1), i0 = Math.floor(p), f = p - i0;
+    o.push(a[i0] * (1 - f) + a[Math.min(i0 + 1, a.length - 1)] * f); }
+  return o;
+}
+function traits(buf) {
+  const x = buf.getChannelData(0), sr = buf.sampleRate, hop = Math.round(sr * .02), win = Math.round(sr * .04);
+  const dec = Math.max(1, Math.round(sr / 11025)), srd = sr / dec, n = Math.max(0, Math.floor((x.length - win) / hop));
+  const E = [], F = [];
+  for (let i = 0; i < n; i++) { let s2 = 0; for (let k = 0; k < win; k++) s2 += x[i * hop + k] ** 2; E.push(Math.sqrt(s2 / win)); }
+  const mx = Math.max(1e-9, ...E), thr = mx * .08, lmin = Math.floor(srd / 400), lmax = Math.floor(srd / 75);
+  for (let i = 0; i < n; i++) {
+    if (E[i] < thr) { F.push(0); continue; }
+    const m = Math.floor(win / dec), seg = new Float32Array(m);
+    for (let k = 0; k < m; k++) { let a = 0; for (let q = 0; q < dec; q++) a += x[i * hop + k * dec + q]; seg[k] = a / dec; }
+    let r0 = 0; for (let k = 0; k < m; k++) r0 += seg[k] * seg[k];
+    const R = []; let z = -1;
+    for (let l = 1; l <= Math.min(lmax, m - 1); l++) { let r = 0; for (let k = 0; k + l < m; k++) r += seg[k] * seg[k + l]; R[l] = r; if (z < 0 && r < 0) z = l; }
+    let best = 0, bl = 0;
+    if (z > 0) for (let l = Math.max(z, lmin); l < R.length; l++) if (R[l] > best) { best = R[l]; bl = l; }
+    F.push(bl && best / r0 > .4 ? srd / bl : 0);
+  }
+  let a = 0, b = n - 1; while (a < n && E[a] < thr) a++; while (b > a && E[b] < thr) b--;
+  const env = E.slice(a, b + 1).map(v => v / mx), f0 = F.slice(a, b + 1), pauses = [];
+  for (let i = 0; i < env.length;) {
+    if (env[i] < .06) { let j = i; while (j < env.length && env[j] < .06) j++; if (j - i >= 6) pauses.push((i + j) / 2 / env.length); i = j; } else i++;
+  }
+  return {env:env, f0:f0, dur:env.length * .02, pauses:pauses};
+}
+function contour(f0) {
+  const v = f0.filter(x => x > 0); if (v.length < 5) return null;
+  const m = Math.exp(v.reduce((s, x) => s + Math.log(x), 0) / v.length);
+  let last = null; const o = f0.map(x => { if (x > 0) last = 12 * Math.log2(x / m); return last; });
+  const first = o.find(x => x !== null); return o.map(x => x === null ? first : x);
+}
+function comparer(R, S) {
+  const dur = Math.min(R.dur, S.dur) / Math.max(R.dur, S.dur) || 0;
+  const eR = resamp(R.env, 80), eS = resamp(S.env, 80);
+  const rythme = Math.round(.6 * 100 * Math.exp(-dtw(eR, eS) / .2) + .4 * 100 * Math.pow(dur, 1.5));
+  let pauses = 100;
+  if (R.pauses.length || S.pauses.length) {
+    const libre = S.pauses.slice(); let ok = 0;
+    R.pauses.forEach(p => { const i = libre.findIndex(q => Math.abs(q - p) < .1); if (i >= 0) { ok++; libre.splice(i, 1); } });
+    pauses = Math.round(100 * 2 * ok / (R.pauses.length + S.pauses.length));
+  }
+  const cR = contour(R.f0), cS = contour(S.f0);
+  const intonation = cR && cS ? Math.round(100 * Math.exp(-dtw(resamp(cR, 50), resamp(cS, 50)) / 3)) : 50;
+  return {rythme:rythme, pauses:pauses, intonation:intonation, eR:eR, eS:eS, cR:cR && resamp(cR, 50), cS:cS && resamp(cS, 50), pR:R.pauses, pS:S.pauses};
+}
+function tracer(cv, r) {
+  cv.width = 600; cv.height = 160;
+  const g = cv.getContext('2d'), W = 600, bleu = '#1b6ca8', orange = '#e67e22';
+  const ligne = (a, col, y0, h, mn, mx) => { g.strokeStyle = col; g.lineWidth = 2; g.beginPath();
+    a.forEach((v, i) => { const x = i * W / (a.length - 1), y = y0 + h - (v - mn) / (mx - mn || 1) * h; i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); };
+  ligne(r.eR, bleu, 5, 65, 0, 1); ligne(r.eS, orange, 5, 65, 0, 1);
+  if (r.cR && r.cS) { const t = r.cR.concat(r.cS), mn = Math.min(...t), mx = Math.max(...t); ligne(r.cR, bleu, 90, 60, mn, mx); ligne(r.cS, orange, 90, 60, mn, mx); }
+  r.pR.forEach(p => { g.fillStyle = bleu; g.fillRect(p * W - 2, 72, 4, 8); });
+  r.pS.forEach(p => { g.fillStyle = orange; g.fillRect(p * W - 2, 80, 4, 8); });
+}
+
+/* ---------- EXERCICE (Intermédiaire / Locuteur) ---------- */
+let _ctx = null;
+const ctxAudio = () => _ctx || (_ctx = new (window.AudioContext || window.webkitAudioContext)());
+const dataUrl = f => 'data:' + f.mime + ';base64,' + f.data;
+async function decoder(f) {
+  const bin = atob(f.data), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return ctxAudio().decodeAudioData(u.buffer);
+}
+const etat = {};
+async function exercice(niveau) {
+  app.innerHTML = '<p class="mut">Chargement…</p>';
+  const r = await api('cartes', {niveau:niveau});
+  if (!r.ok) { app.innerHTML = '<p class="err">' + esc(r.erreur) + '</p>' + retour(); return; }
+  if (!r.cartes.length) { app.innerHTML = '<div class="carte"><b>Bravo !</b><p>Il n\'y a plus rien à faire pour le moment. Reviens plus tard pour les révisions.</p></div>' + retour(); return; }
+  const c = r.cartes[0];
+  const items = [];
+  if (c.Nom_Fichier_Image) items.push({niveau:niveau, type:'image', nom:c.Nom_Fichier_Image});
+  if (c.Nom_Fichier_Audio) items.push({niveau:niveau, type:'audio', nom:c.Nom_Fichier_Audio, carte_id:c.ID});
+  const m = items.length ? await api('media', {items:items}) : {fichiers:[]};
+  const img = m.fichiers.find(f => f.data && f.mime.indexOf('image') === 0), aud = m.fichiers.find(f => f.data && f.mime.indexOf('audio') === 0);
+  etat.carte = c; etat.niveau = niveau; etat.ref = aud;
+  let h = '<h1>' + (niveau === 'locuteur' ? 'Locuteur' : 'Intermédiaire') + '</h1>' + retour() + '<div class="carte">';
+  if (img) h += '<img class="exo" src="' + dataUrl(img) + '"><p class="mut" style="text-align:center">Nomme ce que tu vois</p><div class="mot" id="rep" hidden>' + esc(c.Texte_Reo) + '</div>';
+  else h += '<div class="mot">' + esc(c.Texte_Reo) + '</div>';
+  h += '<p class="mut">Entraîne-toi à lire à voix haute, puis enregistre-toi.</p>'
+     + '<button id="rec" class="rec">● Enregistrer</button><span id="etat" class="mut"></span><div id="res"></div></div>';
+  app.innerHTML = h;
+  if (!aud) document.getElementById('etat').textContent = ' (audio modèle manquant : demande à ton formateur)';
+  document.getElementById('rec').onclick = enregistrer;
+}
+async function enregistrer() {
+  const b = document.getElementById('rec'), et = document.getElementById('etat');
+  if (etat.mr && etat.mr.state === 'recording') { etat.mr.stop(); return; }
+  if (!etat.ref) { et.textContent = ' Audio modèle manquant.'; return; }
+  let flux;
+  try { flux = await navigator.mediaDevices.getUserMedia({audio:true}); }
+  catch (e) { et.textContent = ' Micro refusé : autorise le micro dans ton navigateur puis recommence.'; return; }
+  const morceaux = [], mr = new MediaRecorder(flux);
+  etat.mr = mr;
+  mr.ondataavailable = e => morceaux.push(e.data);
+  mr.onstop = () => { flux.getTracks().forEach(t => t.stop()); b.textContent = '● Recommencer'; et.textContent = ''; envoyerEssai(new Blob(morceaux, {type:mr.mimeType || 'audio/webm'})); };
+  mr.start(); b.textContent = '■ Arrêter'; et.textContent = ' Enregistrement…';
+}
+async function envoyerEssai(blob, auto, rejouer) {
+  const res = document.getElementById('res'), c = etat.carte;
+  res.innerHTML = '<p class="mut">Analyse en cours…</p>';
+  try {
+    if (!auto && !rejouer) {
+      const buf = await ctxAudio().decodeAudioData(await blob.arrayBuffer());
+      etat.cmp = comparer(traits(await decoder(etat.ref)), traits(buf));
+      etat.blob = blob;
+      etat.b64 = await new Promise(ok => { const fr = new FileReader(); fr.onload = () => ok(fr.result.split(',')[1]); fr.readAsDataURL(blob); });
+    }
+    const q = etat.cmp, j = await api('essai', {carte_id:c.ID, audio:etat.b64, mime:etat.blob.type, rythme:q.rythme, pauses:q.pauses, intonation:q.intonation, auto_validation:!!auto});
+    if (j.consentement === false) {
+      res.innerHTML = '<p>Pour enregistrer ta voix, ton accord est nécessaire : elle reste privée et seul ton formateur peut l\'écouter.</p><button id="oui">J\'accepte</button>';
+      document.getElementById('oui').onclick = async () => { await api('consentement'); moi.consentement = true; envoyerEssai(null, false, true); };
+      return;
+    }
+    if (!j.ok) { res.innerHTML = '<p class="err">' + esc(j.erreur) + '</p>'; return; }
+    const fin = j.reussi || j.auto_validee || j.echec_definitif;
+    let h = '<h2 class="' + (j.reussi || j.auto_validee ? 'ok' : 'err') + '">' + (j.auto_validee ? 'Auto-validé' : j.reussi ? 'Réussi ! ' : 'Pas encore… ') + j.score + ' / 100</h2>'
+          + '<p class="mut">Seuil : ' + j.seuil + '</p>';
+    [['Rythme', j.detail.rythme], ['Pauses', j.detail.pauses], ['Intonation', j.detail.intonation]].forEach(x =>
+      h += x[0] + ' : ' + x[1] + '<div class="barre"><div style="width:' + x[1] + '%"></div></div>');
+    h += '<canvas id="cv"></canvas><p class="mut">Bleu : le modèle · Orange : toi. En haut le rythme, en bas la mélodie.</p>'
+       + '<p><b>Écoute le modèle :</b></p><audio controls src="' + dataUrl(etat.ref) + '" style="width:100%"></audio>';
+    if (!j.reussi && !j.auto_validee && etat.niveau === 'locuteur' && !auto)
+      h += '<p>Après avoir écouté, tu estimes avoir bien dit la phrase ?</p><button id="av" class="sec">Je m\'auto-valide</button>';
+    if (!fin) h += '<p>Il te reste ' + j.essais_restants + ' essai(s). Réécoute le modèle et recommence.</p>';
+    else h += '<button onclick="exercice(\'' + etat.niveau + '\')">Suivant →</button>';
+    if (j.echec_definitif) h += '<p class="mut">Cette carte reviendra plus tard' + (j.similaire ? ', avec un mot proche' : '') + '.</p>';
+    res.innerHTML = h;
+    const rep = document.getElementById('rep'); if (rep && fin) rep.hidden = false;
+    tracer(document.getElementById('cv'), q);
+    const av = document.getElementById('av'); if (av) av.onclick = () => envoyerEssai(null, true);
+  } catch (e) { res.innerHTML = '<p class="err">Erreur : ' + esc(e.message) + '</p>'; }
+}
+
+/* ---------- DÉMARRAGE ---------- */
+if (jeton && role === 'f') chargerFormateur();
+else if (jeton) { accueil(); }
+else ecranConnexion();
+</script>
+</body>
+</html>
